@@ -9,33 +9,175 @@
 (function () {
   var STORAGE_PREFIX = 'badabing_v1:';
   var CHUNK_LIMIT = 3600;
+  var CHUNK_PACE_MS = 22;
+  var DEADLOCK_API = 'https://api.deadlock-api.com';
   var seq = 0;
-  var cachedMetaText = null;
-  var activeFetch = null;
+
+  var manifestCache = null;
+  var payloadByReq = Object.create(null); // reqId -> { kind, chunks: string[] }
+
+  function fnv1a32Hex(str) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return ('00000000' + h.toString(16)).slice(-8);
+  }
 
   function emitTitle(payload) {
     seq += 1;
     document.title = 'BADABING_RES:' + seq + ':' + payload;
   }
 
-  function sendChunked(reqId, kind, text) {
+  // Optional IndexedDB cache (survives restarts; gracefully no-ops if disabled)
+  function idbOpen() {
+    return new Promise(function (resolve) {
+      try {
+        if (!window.indexedDB) { resolve(null); return; }
+        var req = window.indexedDB.open('badabing_relay_v2', 1);
+        req.onupgradeneeded = function () {
+          try { req.result.createObjectStore('kv'); } catch (e) {}
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { resolve(null); };
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  function idbGet(key) {
+    return idbOpen().then(function (db) {
+      if (!db) return null;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction('kv', 'readonly');
+          var req = tx.objectStore('kv').get(key);
+          req.onsuccess = function () { resolve(req.result || null); };
+          req.onerror = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+    });
+  }
+
+  function idbSet(key, val) {
+    return idbOpen().then(function (db) {
+      if (!db) return;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(val, key);
+          tx.oncomplete = function () { resolve(); };
+          tx.onerror = function () { resolve(); };
+        } catch (e) { resolve(); }
+      });
+    });
+  }
+
+  function splitIntoChunks(text) {
     var total = Math.max(1, Math.ceil(text.length / CHUNK_LIMIT));
-    var idx = 0;
+    var out = [];
+    for (var i = 0; i < total; i++) {
+      out.push(text.slice(i * CHUNK_LIMIT, (i + 1) * CHUNK_LIMIT));
+    }
+    return out;
+  }
+
+  function sendIndices(reqId, kind, chunks, indices) {
+    var total = chunks.length;
+    var pos = 0;
     function next() {
-      var slice = text.slice(idx * CHUNK_LIMIT, (idx + 1) * CHUNK_LIMIT);
-      emitTitle(kind + '|' + reqId + '|' + idx + '|' + total + '|' + slice);
-      idx += 1;
-      if (idx < total) {
-        setTimeout(next, 24);
+      if (pos >= indices.length) return;
+      var idx = indices[pos++];
+      if (idx >= 0 && idx < total) {
+        emitTitle(kind + '|' + reqId + '|' + idx + '|' + total + '|' + chunks[idx]);
+      }
+      if (pos < indices.length) {
+        setTimeout(next, CHUNK_PACE_MS);
       }
     }
     next();
   }
 
+  function sendChunked(reqId, kind, text, withHeader) {
+    var chunks = splitIntoChunks(text);
+    // Keep last 4 payloads in memory for selective-repeat NACK recovery
+    var keys = Object.keys(payloadByReq);
+    if (keys.length > 4) delete payloadByReq[keys[0]];
+    payloadByReq[reqId] = { kind: kind, chunks: chunks };
+
+    var allIdx = [];
+    for (var i = 0; i < chunks.length; i++) allIdx.push(i);
+
+    if (withHeader) {
+      emitTitle('HDR|' + reqId + '|' + kind + '|' + chunks.length + '|' + fnv1a32Hex(text));
+      setTimeout(function () {
+        sendIndices(reqId, kind, chunks, allIdx);
+      }, CHUNK_PACE_MS);
+    } else {
+      sendIndices(reqId, kind, chunks, allIdx);
+    }
+  }
+
+  function handleNack(reqId, targetId, missingCsv) {
+    var entry = payloadByReq[targetId];
+    if (!entry) {
+      emitTitle('ERR|' + reqId + '|nack_expired');
+      return;
+    }
+    var indices = (missingCsv || '')
+      .split(',')
+      .map(function (s) { return Number(s); })
+      .filter(function (n) { return Number.isFinite(n) && n >= 0 && n < entry.chunks.length; });
+    if (indices.length === 0) {
+      emitTitle('OK|' + reqId + '|nack_empty');
+      return;
+    }
+    sendIndices(targetId, entry.kind, entry.chunks, indices);
+  }
+
+  function fetchManifest() {
+    if (manifestCache && Date.now() - manifestCache.at < 300000) {
+      return Promise.resolve(manifestCache.data);
+    }
+    return fetch('./manifest.json?t=' + Math.floor(Date.now() / 600000), { cache: 'no-cache' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (data && data.schemaVersion === 1) {
+          manifestCache = { at: Date.now(), data: data };
+          return data;
+        }
+        return null;
+      })
+      .catch(function () { return null; });
+  }
+
+  function fetchVerifiedAsset(fileName, expectedHash, cacheKey) {
+    return idbGet(cacheKey).then(function (cached) {
+      if (cached && expectedHash && cached.hash === expectedHash && typeof cached.text === 'string') {
+        return cached.text;
+      }
+      return fetch('./' + fileName + '?t=' + Math.floor(Date.now() / 3600000), { cache: 'no-cache' })
+        .then(function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.text();
+        })
+        .then(function (txt) {
+          var actualHash = fnv1a32Hex(txt);
+          if (expectedHash && actualHash !== expectedHash) {
+            throw new Error('checksum_mismatch');
+          }
+          idbSet(cacheKey, { hash: actualHash, text: txt });
+          return txt;
+        });
+    });
+  }
+
   function handleGetPrefs(reqId) {
     try {
       var raw = localStorage.getItem(STORAGE_PREFIX + 'prefs') || '{}';
-      sendChunked(reqId, 'PREFS', raw);
+      sendChunked(reqId, 'PREFS', raw, false);
     } catch (err) {
       emitTitle('ERR|' + reqId + '|storage_read');
     }
@@ -53,39 +195,80 @@
   }
 
   function handleGetMeta(reqId, sinceIso) {
-    if (cachedMetaText) {
-      sendChunked(reqId, 'META', cachedMetaText);
-      return;
-    }
-    if (activeFetch) {
-      activeFetch.then(function (txt) {
-        if (txt) sendChunked(reqId, 'META', txt);
-        else emitTitle('ERR|' + reqId + '|meta_fetch');
-      });
-      return;
-    }
-
-    activeFetch = fetch('./meta.json?t=' + Math.floor(Date.now() / 3600000), { cache: 'no-cache' })
-      .then(function (res) {
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return res.text();
+    fetchManifest()
+      .then(function (manifest) {
+        var expectedHash = manifest && manifest.meta ? manifest.meta.fnv1a32 : null;
+        return fetchVerifiedAsset('meta.json', expectedHash, 'meta_v2');
       })
       .then(function (txt) {
         var parsed = JSON.parse(txt);
         if (sinceIso && parsed && parsed.generatedAt && parsed.generatedAt <= sinceIso) {
           emitTitle('META_UNCHANGED|' + reqId + '|' + parsed.generatedAt);
-          return null;
+          return;
         }
-        cachedMetaText = txt;
-        sendChunked(reqId, 'META', txt);
-        return txt;
+        sendChunked(reqId, 'META', txt, true);
       })
       .catch(function () {
         emitTitle('ERR|' + reqId + '|meta_fetch');
-        return null;
+      });
+  }
+
+  function handleGetModel(reqId, currentVer) {
+    fetchManifest()
+      .then(function (manifest) {
+        if (manifest && manifest.model && currentVer && manifest.model.version === currentVer) {
+          emitTitle('MODEL_UNCHANGED|' + reqId + '|' + currentVer);
+          return null;
+        }
+        var expectedHash = manifest && manifest.model ? manifest.model.fnv1a32 : null;
+        return fetchVerifiedAsset('model.json', expectedHash, 'model_v2');
       })
-      .finally(function () {
-        activeFetch = null;
+      .then(function (txt) {
+        if (!txt) return;
+        var parsed = JSON.parse(txt);
+        if (currentVer && parsed && parsed.modelVersion === currentVer) {
+          emitTitle('MODEL_UNCHANGED|' + reqId + '|' + currentVer);
+          return;
+        }
+        sendChunked(reqId, 'MODEL', txt, true);
+      })
+      .catch(function () {
+        emitTitle('ERR|' + reqId + '|model_fetch');
+      });
+  }
+
+  function handleGetProfile(reqId, accountId, heroId) {
+    if (!accountId || !/^\d+$/.test(accountId)) {
+      emitTitle('ERR|' + reqId + '|invalid_account_id');
+      return;
+    }
+    var rankUrl = DEADLOCK_API + '/v1/players/rank?account_ids=' + accountId;
+    var heroUrl = DEADLOCK_API + '/v1/players/hero-stats?account_ids=' + accountId;
+    Promise.all([
+      fetch(rankUrl).then(function (r) { return r.ok ? r.json() : []; }).catch(function () { return []; }),
+      fetch(heroUrl).then(function (r) { return r.ok ? r.json() : []; }).catch(function () { return []; }),
+    ])
+      .then(function (res) {
+        var ranks = Array.isArray(res[0]) ? res[0] : [];
+        var stats = Array.isArray(res[1]) ? res[1] : [];
+        var badge = ranks[0] && typeof ranks[0].badge === 'number' ? ranks[0].badge : null;
+        var hid = Number(heroId);
+        var heroRow = stats.find(function (s) { return Number(s.hero_id) === hid; }) || null;
+        var games = heroRow ? Number(heroRow.matches_played || 0) : 0;
+        var wins = heroRow ? Number(heroRow.wins || 0) : 0;
+        var avgSpm = heroRow && heroRow.networth_per_min ? Math.round(heroRow.networth_per_min) : null;
+        var payload = JSON.stringify({
+          accountId: accountId,
+          badge: badge,
+          heroGames: games,
+          heroWinRate: games > 0 ? Number((wins / games).toFixed(3)) : null,
+          heroAvgSpm: avgSpm,
+          enemyRecords: {},
+        });
+        sendChunked(reqId, 'PROFILE', payload, true);
+      })
+      .catch(function () {
+        emitTitle('ERR|' + reqId + '|profile_fetch');
       });
   }
 
@@ -105,18 +288,24 @@
     var cmd = params.cmd || '';
     var reqId = params.id || '0';
     if (cmd === 'ping') {
-      emitTitle('READY|' + reqId + '|v1');
+      emitTitle('READY|' + reqId + '|v2');
     } else if (cmd === 'get_prefs') {
       handleGetPrefs(reqId);
     } else if (cmd === 'set_prefs') {
       handleSetPrefs(reqId, params.data || '');
     } else if (cmd === 'get_meta') {
       handleGetMeta(reqId, decodeURIComponent(params.since || ''));
+    } else if (cmd === 'get_model') {
+      handleGetModel(reqId, decodeURIComponent(params.ver || ''));
+    } else if (cmd === 'get_profile') {
+      handleGetProfile(reqId, decodeURIComponent(params.account_id || ''), params.hero_id || '0');
+    } else if (cmd === 'nack') {
+      handleNack(reqId, decodeURIComponent(params.target || ''), decodeURIComponent(params.missing || ''));
     }
   }
 
   window.addEventListener('hashchange', processHash);
-  emitTitle('READY|boot|v1');
+  emitTitle('READY|boot|v2');
   if (window.location.hash) {
     setTimeout(processHash, 30);
   }

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-11T13:43:36.593Z",
+  "patchTitle": "Holiday Greetings from NYC",
+  "patchDate": "2026-12-10T20:23:21Z",
+  "patchTier": "minor",
+  "assetDigest": "610c50ff4751bed6",
+  "meta": {
+    "file": "meta.json",
+    "version": "2026-12-11T05:02:20.165Z:Holiday Greetings from NYC",
+    "bytes": 800215,
+    "fnv1a32": "332ca9c3"
+  },
+  "model": {
+    "file": "model.json",
+    "version": "2.1-lgbm_medium-catboost",
+    "bytes": 118441,
+    "fnv1a32": "1418f568"
+  }
+}
