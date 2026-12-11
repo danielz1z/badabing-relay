@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>BADABING_BOOT</title>
+</head>
+<body>
+<script>
+(function () {
+  var STORAGE_PREFIX = 'badabing_v1:';
+  var CHUNK_LIMIT = 3600;
+  var seq = 0;
+  var cachedMetaText = null;
+  var activeFetch = null;
+
+  function emitTitle(payload) {
+    seq += 1;
+    document.title = 'BADABING_RES:' + seq + ':' + payload;
+  }
+
+  function sendChunked(reqId, kind, text) {
+    var total = Math.max(1, Math.ceil(text.length / CHUNK_LIMIT));
+    var idx = 0;
+    function next() {
+      var slice = text.slice(idx * CHUNK_LIMIT, (idx + 1) * CHUNK_LIMIT);
+      emitTitle(kind + '|' + reqId + '|' + idx + '|' + total + '|' + slice);
+      idx += 1;
+      if (idx < total) {
+        setTimeout(next, 24);
+      }
+    }
+    next();
+  }
+
+  function handleGetPrefs(reqId) {
+    try {
+      var raw = localStorage.getItem(STORAGE_PREFIX + 'prefs') || '{}';
+      sendChunked(reqId, 'PREFS', raw);
+    } catch (err) {
+      emitTitle('ERR|' + reqId + '|storage_read');
+    }
+  }
+
+  function handleSetPrefs(reqId, encodedJson) {
+    try {
+      var decoded = decodeURIComponent(encodedJson || '{}');
+      JSON.parse(decoded);
+      localStorage.setItem(STORAGE_PREFIX + 'prefs', decoded);
+      emitTitle('OK|' + reqId + '|prefs_saved');
+    } catch (err) {
+      emitTitle('ERR|' + reqId + '|storage_write');
+    }
+  }
+
+  function handleGetMeta(reqId, sinceIso) {
+    if (cachedMetaText) {
+      sendChunked(reqId, 'META', cachedMetaText);
+      return;
+    }
+    if (activeFetch) {
+      activeFetch.then(function (txt) {
+        if (txt) sendChunked(reqId, 'META', txt);
+        else emitTitle('ERR|' + reqId + '|meta_fetch');
+      });
+      return;
+    }
+
+    activeFetch = fetch('./meta.json?t=' + Math.floor(Date.now() / 3600000), { cache: 'no-cache' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
+      .then(function (txt) {
+        var parsed = JSON.parse(txt);
+        if (sinceIso && parsed && parsed.generatedAt && parsed.generatedAt <= sinceIso) {
+          emitTitle('META_UNCHANGED|' + reqId + '|' + parsed.generatedAt);
+          return null;
+        }
+        cachedMetaText = txt;
+        sendChunked(reqId, 'META', txt);
+        return txt;
+      })
+      .catch(function () {
+        emitTitle('ERR|' + reqId + '|meta_fetch');
+        return null;
+      })
+      .finally(function () {
+        activeFetch = null;
+      });
+  }
+
+  var lastHandledHash = '';
+
+  function processHash() {
+    var hash = (window.location.hash || '').replace(/^#/, '');
+    if (!hash || hash === lastHandledHash) return;
+    lastHandledHash = hash;
+    var parts = hash.split('&');
+    var params = {};
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].split('=');
+      if (kv[0]) params[kv[0]] = kv.slice(1).join('=');
+    }
+
+    var cmd = params.cmd || '';
+    var reqId = params.id || '0';
+    if (cmd === 'ping') {
+      emitTitle('READY|' + reqId + '|v1');
+    } else if (cmd === 'get_prefs') {
+      handleGetPrefs(reqId);
+    } else if (cmd === 'set_prefs') {
+      handleSetPrefs(reqId, params.data || '');
+    } else if (cmd === 'get_meta') {
+      handleGetMeta(reqId, decodeURIComponent(params.since || ''));
+    }
+  }
+
+  window.addEventListener('hashchange', processHash);
+  emitTitle('READY|boot|v1');
+  if (window.location.hash) {
+    setTimeout(processHash, 30);
+  }
+})();
+</script>
+</body>
+</html>
