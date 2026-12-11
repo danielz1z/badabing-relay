@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-11T13:43:36.593Z",
+  "updatedAt": "2026-12-11T15:45:43.243Z",
   "patchTitle": "Holiday Greetings from NYC",
   "patchDate": "2026-12-10T20:23:21Z",
   "patchTier": "minor",
@@ -13,8 +13,8 @@
   },
   "model": {
     "file": "model.json",
-    "version": "2.1-lgbm_medium-catboost",
-    "bytes": 118441,
-    "fnv1a32": "1418f568"
+    "version": "2.1-arena_a0_lgbm-arena_a0_catboost",
+    "bytes": 124451,
+    "fnv1a32": "76ebe729"
   }
 }
